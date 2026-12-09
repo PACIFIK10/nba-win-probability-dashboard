@@ -16,12 +16,13 @@
   <header>
     <h1>🏀 Live Win Probability</h1>
     <p class="subtitle">nba_api &rarr; pandas &rarr; PyTorch &rarr; Flask &rarr; WebSocket</p>
+    <p class="model-badge" id="model-badge"></p>
   </header>
 
   <section class="controls">
     <label for="game-select">Game</label>
     <select id="game-select"></select>
-    <button id="start-btn">▶ Start Replay</button>
+    <button id="start-btn">▶ Watch</button>
     <span id="status-pill" class="pill">idle</span>
   </section>
 
@@ -32,6 +33,7 @@
     </div>
     <div class="mid">
       <div class="clock" id="clock">12:00 · Q1</div>
+      <div class="scoreline" id="scoreline"></div>
       <div class="score-diff" id="score-diff">0</div>
       <div class="possession" id="possession">—</div>
     </div>

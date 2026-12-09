@@ -12,11 +12,10 @@ Two ways to feed it live games:
    it feels like a live broadcast. This is what the bundled dashboard
    uses out of the box.
 
-2. LIVE MODE (needs real internet access to nba.com's live endpoints):
-   see `stream_from_nba_live()` below for the hook point -- swap the event
-   source from the CSV replay to `nba_api.live.nba.endpoints.playbyplay`
-   polling and everything downstream (feature building + inference +
-   websocket push) is unchanged.
+2. LIVE MODE: today's real NBA games from the NBA live-data CDN
+   (`live_feed.py`). The server polls each game's play-by-play every few
+   seconds, runs new actions through the same feature builder used for
+   training, and pushes a win probability per action over the WebSocket.
 
 Run:
     python src/serve.py
@@ -33,6 +32,8 @@ import pandas as pd
 
 from features import build_features_for_game
 from inference import get_model
+import live_feed
+from live_feed import FeedError, GameFeatureBuilder
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RAW_DIR = os.path.join(BASE_DIR, "data", "raw")
@@ -159,27 +160,117 @@ def ws_live(ws, game_id):
         time.sleep(speed)
 
 
-def stream_from_nba_live(game_id: str):
-    """
-    Hook point for a REAL live feed. Not called by default (requires
-    network access to nba.com's live-data endpoints, which most sandboxed
-    environments can't reach). On a normal machine you'd do:
+LIVE_POLL_SECONDS = 5
+PREGAME_POLL_SECONDS = 30
 
-        from nba_api.live.nba.endpoints import playbyplay
-        import time
-        seen = set()
+
+@app.route("/api/live/games")
+def api_live_games():
+    """Today's NBA slate (scheduled, in progress and final)."""
+    try:
+        return jsonify(live_feed.todays_games())
+    except FeedError as e:
+        return jsonify({"date": None, "games": [], "error": str(e)}), 502
+
+
+@app.route("/api/model-info")
+def api_model_info():
+    model = get_model()
+    return jsonify({"trained_on": model.meta.get("trained_on", {"source": "unknown"}),
+                    "val_metrics": model.meta.get("val_metrics")})
+
+
+def _live_payload(action, feats, prob):
+    return {
+        "action_number": action.get("actionNumber"),
+        "period": int(action.get("period") or 1),
+        "period_label": live_feed.period_label(int(action.get("period") or 1)),
+        "clock": live_feed.clock_display(action.get("clock")),
+        "score_diff": int(feats["score_diff"]),
+        "home_fouls": int(feats["home_fouls"]),
+        "away_fouls": int(feats["away_fouls"]),
+        "home_bonus": int(feats["home_bonus"]),
+        "away_bonus": int(feats["away_bonus"]),
+        "possession_home": int(feats["possession_home"]),
+        "home_win_probability": round(prob, 4),
+        "event": GameFeatureBuilder.describe(action),
+    }
+
+
+@sock.route("/ws/nba/<game_id>")
+def ws_nba_live(ws, game_id):
+    """
+    Streams a real NBA game. On connect, sends everything that has happened
+    so far as one "history" message (so the chart fills in at once), then
+    polls the NBA feed and pushes each new action as it happens. Works for
+    games in progress, finished games (full history, then final) and
+    scheduled games (waits for tip-off).
+    """
+    model = get_model()
+    builder = None
+    last_action = 0
+    sent_pregame = False
+
+    def send(obj):
+        ws.send(json.dumps(obj))
+
+    try:
         while True:
-            pbp = playbyplay.PlayByPlay(game_id).get_dict()
-            for action in pbp["game"]["actions"]:
-                if action["actionNumber"] not in seen:
-                    seen.add(action["actionNumber"])
-                    yield action
-            time.sleep(3)
+            try:
+                box = live_feed.fetch_boxscore(game_id)["game"]
+            except FeedError as e:
+                # Before tip-off the boxscore file often doesn't exist yet.
+                if not sent_pregame:
+                    send({"type": "pregame", "status_text": "Waiting for tip-off", "detail": str(e)})
+                    sent_pregame = True
+                time.sleep(PREGAME_POLL_SECONDS)
+                continue
 
-    ...then map each `action` into the same feature dict shape used above
-    and push it over the websocket exactly like ws_live() does.
-    """
-    raise NotImplementedError("See docstring - wire this up on a machine with live internet access.")
+            status = int(box.get("gameStatus", 1))
+            home, away = box["homeTeam"], box["awayTeam"]
+            if builder is None:
+                builder = GameFeatureBuilder(home["teamId"], away["teamId"])
+                send({"type": "meta", "home": home["teamTricode"], "away": away["teamTricode"],
+                      "status": status, "status_text": box.get("gameStatusText", "")})
+
+            if status == live_feed.STATUS_SCHEDULED:
+                if not sent_pregame:
+                    send({"type": "pregame", "status_text": box.get("gameStatusText", "Scheduled")})
+                    sent_pregame = True
+                time.sleep(PREGAME_POLL_SECONDS)
+                continue
+
+            try:
+                actions = live_feed.fetch_playbyplay(game_id)["game"]["actions"]
+            except FeedError as e:
+                send({"type": "warning", "message": f"feed hiccup: {e}; retrying"})
+                time.sleep(LIVE_POLL_SECONDS)
+                continue
+
+            new = [a for a in actions if int(a.get("actionNumber", 0)) > last_action]
+            batch = []
+            for action in sorted(new, key=lambda a: int(a.get("actionNumber", 0))):
+                feats = builder.update(action)
+                prob = model.predict(feats)
+                payload = _live_payload(action, feats, prob)
+                payload["home_score"] = builder.score_home
+                payload["away_score"] = builder.score_away
+                batch.append(payload)
+                last_action = int(action.get("actionNumber", last_action))
+
+            is_final = status == live_feed.STATUS_FINAL
+            if batch:
+                send({"type": "history" if len(batch) > 1 else "event",
+                      "events": batch, "status_text": box.get("gameStatusText", "")})
+            if is_final:
+                send({"type": "final", "home_score": int(home.get("score") or 0),
+                      "away_score": int(away.get("score") or 0)})
+                return
+            time.sleep(LIVE_POLL_SECONDS)
+    except Exception as e:
+        # Usually the viewer closed the tab; log anything else for debugging.
+        app.logger.info("live stream for %s ended: %r", game_id, e)
+        return
 
 
 if __name__ == "__main__":

@@ -136,3 +136,9 @@ button:disabled { opacity: 0.5; cursor: default; }
 .log li { padding: 4px 0; border-bottom: 1px dashed var(--border); color: var(--text); }
 .log li:last-child { border-bottom: none; }
 .log li .t { color: var(--muted); margin-right: 6px; }
+
+.model-badge { margin: 6px 0 0; font-size: 0.75rem; color: var(--muted); }
+.model-badge.warn { color: #f5b14c; }
+.scoreline { font-size: 1.05rem; font-weight: 600; letter-spacing: 0.02em; margin: 2px 0; }
+.pill.pregame { color: #f5b14c; border-color: #f5b14c; }
+.bonus-tag:empty { display: none; }

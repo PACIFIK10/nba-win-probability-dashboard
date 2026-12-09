@@ -98,11 +98,21 @@ def train(args):
             print(f"epoch {epoch:3d}/{args.epochs}  train_loss={epoch_loss:.4f}  "
                   f"val_acc={acc:.4f}  val_logloss={ll:.4f}  val_brier={brier:.4f}")
 
+    meta_path = os.path.join(PROCESSED_DIR, "features_meta.json")
+    trained_on = {"source": "synthetic", "games": int(df["game_id"].nunique())}
+    if os.path.exists(meta_path):
+        with open(meta_path) as f:
+            trained_on = json.load(f)
+
     os.makedirs(MODELS_DIR, exist_ok=True)
     torch.save(model.state_dict(), os.path.join(MODELS_DIR, "win_probability_net.pt"))
     with open(os.path.join(MODELS_DIR, "norm_stats.json"), "w") as f:
         json.dump({"feature_columns": FEATURE_COLUMNS, "stats": norm_stats,
-                    "hidden": args.hidden}, f, indent=2)
+                    "hidden": args.hidden,
+                    "trained_on": trained_on,
+                    "val_metrics": {"accuracy": round(float(acc), 4),
+                                    "log_loss": round(float(ll), 4),
+                                    "brier": round(float(brier), 4)}}, f, indent=2)
 
     print(f"[train] Saved model -> {MODELS_DIR}/win_probability_net.pt")
     print(f"[train] Saved norm stats -> {MODELS_DIR}/norm_stats.json")

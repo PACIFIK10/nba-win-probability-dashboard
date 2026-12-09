@@ -29,6 +29,7 @@ class WinProbabilityModel:
 
         with open(stats_path) as f:
             meta = json.load(f)
+        self.meta = meta
         self.feature_columns = meta["feature_columns"]
         self.stats = meta["stats"]
 

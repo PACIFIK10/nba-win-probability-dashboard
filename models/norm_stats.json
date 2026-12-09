@@ -38,5 +38,9 @@
       "std": 0.49980554863707083
     }
   },
-  "hidden": 32
+  "hidden": 32,
+  "trained_on": {
+    "source": "synthetic",
+    "games": 80
+  }
 }
