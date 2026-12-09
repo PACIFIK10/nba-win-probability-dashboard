@@ -3,3 +3,9 @@ __pycache__/
 .venv/
 .env
 *.log
+
+# Real game data: rebuilt from the NBA feed, too large for GitHub
+data/raw/live/
+data/processed/features.csv
+data/processed/by_season/
+data/processed/features_meta.json

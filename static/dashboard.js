@@ -140,9 +140,9 @@ async function loadModelInfo() {
       modelBadge.textContent = `Model trained on ${t.games || "?"} simulated games: retrain on real games before trusting live numbers.`;
       modelBadge.classList.add("warn");
     } else {
-      const m = info.val_metrics;
-      modelBadge.textContent = `Model trained on ${t.games} real games (${t.season || "NBA"})` +
-        (m ? ` · validation Brier ${m.brier}, accuracy ${Math.round(m.accuracy * 100)}%` : "");
+      const m = info.test_metrics;
+      modelBadge.textContent = `Model trained on ${t.games} real games (${t.season || "NBA"} seasons)` +
+        (m ? ` · on ${m.games} held-out games: Brier ${m.brier.toFixed(3)}, accuracy ${(m.accuracy * 100).toFixed(1)}%` : "");
     }
   } catch (_) { /* badge is optional */ }
 }

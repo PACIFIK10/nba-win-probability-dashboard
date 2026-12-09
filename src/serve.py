@@ -176,8 +176,16 @@ def api_live_games():
 @app.route("/api/model-info")
 def api_model_info():
     model = get_model()
+    test = None
+    eval_path = os.path.join(BASE_DIR, "models", "eval_metrics.json")
+    if os.path.exists(eval_path):
+        with open(eval_path) as f:
+            ev = json.load(f)
+        test = {**ev["overall"], "games": ev["test_games"],
+                "calibration_error": ev["expected_calibration_error"]}
     return jsonify({"trained_on": model.meta.get("trained_on", {"source": "unknown"}),
-                    "val_metrics": model.meta.get("val_metrics")})
+                    "val_metrics": model.meta.get("val_metrics"),
+                    "test_metrics": test})
 
 
 def _live_payload(action, feats, prob):
