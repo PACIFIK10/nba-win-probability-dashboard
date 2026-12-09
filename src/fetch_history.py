@@ -76,7 +76,7 @@ def main():
     os.makedirs(PROCESSED_DIR, exist_ok=True)
 
     yy = args.season % 100
-    frames, skipped = [], 0
+    frames, skipped, misses_in_a_row = [], 0, 0
     for n in range(args.start, args.start + args.n_games):
         gid = f"002{yy:02d}{n:05d}"
         try:
@@ -84,11 +84,14 @@ def main():
             pbp, hit2 = _cached(gid, "playbyplay", fetch_playbyplay)
         except FeedError as e:
             skipped += 1
+            misses_in_a_row += 1
             print(f"  {gid}: skipped ({e})")
-            if n == args.start and "could not reach" in str(e):
-                print("[fetch_history] Can't reach cdn.nba.com from this machine.")
-                sys.exit(1)
+            if misses_in_a_row >= 25:
+                print("[fetch_history] 25 games in a row failed: either the NBA is blocking "
+                      "this machine or the season has no more games. Stopping.")
+                break
             continue
+        misses_in_a_row = 0
         df = features_for_finished_game(box, pbp)
         if df is None:
             skipped += 1

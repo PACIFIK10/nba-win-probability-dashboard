@@ -22,6 +22,14 @@ import time
 
 import requests
 
+# The NBA's CDN (Akamai) rejects many non-browser clients with HTTP 403,
+# judging by the TLS handshake rather than headers. curl_cffi makes the
+# request look like Chrome; fall back to plain requests if it isn't installed.
+try:
+    from curl_cffi import requests as _browser_requests
+except ImportError:  # pragma: no cover
+    _browser_requests = None
+
 CDN_BASE = "https://cdn.nba.com/static/json/liveData"
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -57,8 +65,11 @@ def _get_json(url: str, ttl: float, timeout: float = 10.0):
         if hit and now - hit[0] < ttl:
             return hit[1]
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=timeout)
-    except requests.RequestException as e:
+        if _browser_requests is not None:
+            resp = _browser_requests.get(url, headers=HEADERS, timeout=timeout, impersonate="chrome")
+        else:
+            resp = requests.get(url, headers=HEADERS, timeout=timeout)
+    except Exception as e:
         raise FeedError(f"could not reach the NBA feed ({e.__class__.__name__})") from e
     if resp.status_code == 403 or resp.status_code == 404:
         # The CDN answers 403/404 for games that have not started or don't exist.
