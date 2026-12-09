@@ -1,14 +1,22 @@
 """
 train.py
 --------
-Trains the WinProbabilityNet on data/processed/features.csv, evaluates it,
-and saves the trained weights + feature scaler to models/.
+Trains the WinProbabilityNet on data/processed/features.csv and saves the
+weights + feature scaler to models/.
+
+Games are split three ways, never splitting a single game across sets:
+    train (72%)       fits the weights
+    validation (8%)   picks the best epoch (early stopping)
+    test (20%)        untouched until the end; evaluate.py reports on it
+Holding the test games out of early stopping keeps the reported metrics
+honest: the epoch was not chosen by looking at them.
 
 Usage:
-    python src/features.py            # build data/processed/features.csv first
-    python src/train.py --epochs 30
+    python src/train.py
+    python src/evaluate.py
 """
 import argparse
+import copy
 import json
 import os
 
@@ -27,21 +35,26 @@ MODELS_DIR = os.path.join(os.path.dirname(__file__), "..", "models")
 
 def load_dataset(path: str = None):
     path = path or os.path.join(PROCESSED_DIR, "features.csv")
-    df = pd.read_csv(path)
-    return df
+    return pd.read_csv(path)
 
 
 def split_by_game(df: pd.DataFrame, test_size: float = 0.2, seed: int = 42):
     splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=seed)
-    train_idx, test_idx = next(splitter.split(df, groups=df["game_id"]))
-    return df.iloc[train_idx].reset_index(drop=True), df.iloc[test_idx].reset_index(drop=True)
+    a_idx, b_idx = next(splitter.split(df, groups=df["game_id"]))
+    return df.iloc[a_idx].reset_index(drop=True), df.iloc[b_idx].reset_index(drop=True)
+
+
+def three_way_split(df: pd.DataFrame, test_size: float = 0.2, val_size: float = 0.1, seed: int = 42):
+    """train / validation / test, grouped by game. evaluate.py calls this with
+    the same arguments to recover exactly the same test games."""
+    rest, test = split_by_game(df, test_size=test_size, seed=seed)
+    train, val = split_by_game(rest, test_size=val_size, seed=seed + 1)
+    return train, val, test
 
 
 def compute_norm_stats(df: pd.DataFrame) -> dict:
-    stats = {}
-    for col in FEATURE_COLUMNS:
-        stats[col] = {"mean": float(df[col].mean()), "std": float(df[col].std() or 1.0)}
-    return stats
+    return {col: {"mean": float(df[col].mean()), "std": float(df[col].std() or 1.0)}
+            for col in FEATURE_COLUMNS}
 
 
 def normalize(df: pd.DataFrame, stats: dict) -> np.ndarray:
@@ -52,51 +65,67 @@ def normalize(df: pd.DataFrame, stats: dict) -> np.ndarray:
     return np.stack(cols, axis=1).astype(np.float32)
 
 
+def metrics(y_true, probs) -> dict:
+    probs = np.clip(probs, 1e-6, 1 - 1e-6)
+    return {"accuracy": float(accuracy_score(y_true, (probs > 0.5).astype(int))),
+            "log_loss": float(log_loss(y_true, probs, labels=[0, 1])),
+            "brier": float(brier_score_loss(y_true, probs))}
+
+
+def predict(model, X: torch.Tensor) -> np.ndarray:
+    model.eval()
+    with torch.no_grad():
+        return torch.sigmoid(model(X)).cpu().numpy()
+
+
 def train(args):
+    torch.manual_seed(args.seed)
     df = load_dataset()
-    train_df, test_df = split_by_game(df, test_size=args.test_size, seed=args.seed)
+    train_df, val_df, test_df = three_way_split(df, args.test_size, args.val_size, args.seed)
+    print(f"[train] games: {train_df.game_id.nunique()} train / {val_df.game_id.nunique()} "
+          f"validation / {test_df.game_id.nunique()} test (held out)")
 
     norm_stats = compute_norm_stats(train_df)
-    X_train = normalize(train_df, norm_stats)
-    y_train = train_df["label"].values.astype(np.float32)
-    X_test = normalize(test_df, norm_stats)
-    y_test = test_df["label"].values.astype(np.float32)
+    X_train = torch.from_numpy(normalize(train_df, norm_stats))
+    y_train = torch.from_numpy(train_df["label"].values.astype(np.float32))
+    X_val = torch.from_numpy(normalize(val_df, norm_stats))
+    y_val = val_df["label"].values
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = WinProbabilityNet(n_features=len(FEATURE_COLUMNS), hidden=args.hidden).to(device)
+    model = WinProbabilityNet(n_features=len(FEATURE_COLUMNS), hidden=args.hidden)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=1e-5)
     criterion = nn.BCEWithLogitsLoss()
 
-    X_train_t = torch.from_numpy(X_train).to(device)
-    y_train_t = torch.from_numpy(y_train).to(device)
-    X_test_t = torch.from_numpy(X_test).to(device)
-
-    n = len(X_train_t)
+    best = {"log_loss": float("inf")}
+    best_state, best_epoch, epochs_without_gain = None, 0, 0
+    n = len(X_train)
     for epoch in range(1, args.epochs + 1):
         model.train()
         perm = torch.randperm(n)
         epoch_loss = 0.0
         for i in range(0, n, args.batch_size):
             idx = perm[i:i + args.batch_size]
-            xb, yb = X_train_t[idx], y_train_t[idx]
-
             optimizer.zero_grad()
-            logits = model(xb)
-            loss = criterion(logits, yb)
+            loss = criterion(model(X_train[idx]), y_train[idx])
             loss.backward()
             optimizer.step()
             epoch_loss += loss.item() * len(idx)
         epoch_loss /= n
 
-        if epoch % max(1, args.epochs // 10) == 0 or epoch == args.epochs:
-            model.eval()
-            with torch.no_grad():
-                test_probs = torch.sigmoid(model(X_test_t)).cpu().numpy()
-            acc = accuracy_score(y_test, (test_probs > 0.5).astype(int))
-            ll = log_loss(y_test, np.clip(test_probs, 1e-6, 1 - 1e-6))
-            brier = brier_score_loss(y_test, test_probs)
-            print(f"epoch {epoch:3d}/{args.epochs}  train_loss={epoch_loss:.4f}  "
-                  f"val_acc={acc:.4f}  val_logloss={ll:.4f}  val_brier={brier:.4f}")
+        m = metrics(y_val, predict(model, X_val))
+        improved = m["log_loss"] < best["log_loss"] - 1e-4
+        if improved:
+            best, best_state, best_epoch, epochs_without_gain = m, copy.deepcopy(model.state_dict()), epoch, 0
+        else:
+            epochs_without_gain += 1
+        print(f"epoch {epoch:3d}/{args.epochs}  train_loss={epoch_loss:.4f}  "
+              f"val_acc={m['accuracy']:.4f}  val_logloss={m['log_loss']:.4f}  "
+              f"val_brier={m['brier']:.4f}{'  *best' if improved else ''}")
+        if epochs_without_gain >= args.patience:
+            print(f"[train] No validation improvement for {args.patience} epochs; stopping.")
+            break
+
+    print(f"[train] Keeping epoch {best_epoch}: val_logloss={best['log_loss']:.4f} "
+          f"val_brier={best['brier']:.4f}")
 
     meta_path = os.path.join(PROCESSED_DIR, "features_meta.json")
     trained_on = {"source": "synthetic", "games": int(df["game_id"].nunique())}
@@ -105,14 +134,15 @@ def train(args):
             trained_on = json.load(f)
 
     os.makedirs(MODELS_DIR, exist_ok=True)
-    torch.save(model.state_dict(), os.path.join(MODELS_DIR, "win_probability_net.pt"))
+    torch.save(best_state, os.path.join(MODELS_DIR, "win_probability_net.pt"))
     with open(os.path.join(MODELS_DIR, "norm_stats.json"), "w") as f:
         json.dump({"feature_columns": FEATURE_COLUMNS, "stats": norm_stats,
-                    "hidden": args.hidden,
-                    "trained_on": trained_on,
-                    "val_metrics": {"accuracy": round(float(acc), 4),
-                                    "log_loss": round(float(ll), 4),
-                                    "brier": round(float(brier), 4)}}, f, indent=2)
+                   "hidden": args.hidden,
+                   "trained_on": trained_on,
+                   "best_epoch": best_epoch,
+                   "split": {"test_size": args.test_size, "val_size": args.val_size,
+                             "seed": args.seed},
+                   "val_metrics": {k: round(v, 4) for k, v in best.items()}}, f, indent=2)
 
     print(f"[train] Saved model -> {MODELS_DIR}/win_probability_net.pt")
     print(f"[train] Saved norm stats -> {MODELS_DIR}/norm_stats.json")
@@ -120,14 +150,15 @@ def train(args):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--epochs", type=int, default=40, help="upper bound; early stopping usually ends sooner")
+    parser.add_argument("--patience", type=int, default=5)
     parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--hidden", type=int, default=32)
     parser.add_argument("--test-size", type=float, default=0.2)
+    parser.add_argument("--val-size", type=float, default=0.1)
     parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
-    train(args)
+    train(parser.parse_args())
 
 
 if __name__ == "__main__":
