@@ -69,7 +69,13 @@ def _get_json(url: str, ttl: float, timeout: float = 10.0):
         raise FeedError(f"no data yet (HTTP {resp.status_code})")
     if resp.status_code != 200:
         raise FeedError(f"NBA feed returned HTTP {resp.status_code}")
-    data = resp.json()
+    try:
+        data = resp.json()
+    except ValueError as e:
+        # Akamai sometimes answers 200 with an HTML "Access Denied" or challenge
+        # page instead of JSON. Report it as a feed error instead of crashing.
+        snippet = resp.text[:120].replace("\n", " ")
+        raise FeedError(f"NBA feed sent non-JSON ({resp.headers.get('Content-Type')}): {snippet}") from e
     with _cache_lock:
         _cache[url] = (now, data)
     return data
@@ -87,9 +93,45 @@ def fetch_playbyplay(game_id: str, ttl: float = 4.0) -> dict:
     return _get_json(f"{CDN_BASE}/playbyplay/playbyplay_{game_id}.json", ttl)
 
 
+SCHEDULE_URL = "https://cdn.nba.com/static/json/staticData/scheduleLeagueV2.json"
+
+
+def _todays_games_from_schedule() -> dict:
+    """Fallback when the live scoreboard is blocked: today's game ids from the
+    season schedule, with status/score filled in from each live boxscore."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo("America/New_York")).strftime("%m/%d/%Y")
+    sched = _get_json(SCHEDULE_URL, ttl=3600)["leagueSchedule"]["gameDates"]
+    day = next((d for d in sched if d.get("gameDate", "").startswith(today)), None)
+    games = []
+    for g in (day or {}).get("games", []):
+        row = {
+            "game_id": g["gameId"],
+            "home": g["homeTeam"]["teamTricode"],
+            "away": g["awayTeam"]["teamTricode"],
+            "home_pts": 0, "away_pts": 0,
+            "status": int(g.get("gameStatus", STATUS_SCHEDULED)),
+            "status_text": (g.get("gameStatusText") or "").strip(),
+        }
+        try:
+            box = fetch_boxscore(g["gameId"])["game"]
+            row.update(home_pts=int(box["homeTeam"].get("score") or 0),
+                       away_pts=int(box["awayTeam"].get("score") or 0),
+                       status=int(box.get("gameStatus", row["status"])),
+                       status_text=(box.get("gameStatusText") or "").strip())
+        except (FeedError, KeyError):
+            pass  # not started yet, or boxscore blocked: keep schedule info
+        games.append(row)
+    return {"date": today, "games": games, "source": "schedule"}
+
+
 def todays_games() -> dict:
     """Today's slate in a compact shape the dashboard can use directly."""
-    sb = fetch_scoreboard()["scoreboard"]
+    try:
+        sb = fetch_scoreboard()["scoreboard"]
+    except (FeedError, KeyError, TypeError):
+        return _todays_games_from_schedule()
     games = []
     for g in sb.get("games", []):
         games.append({

@@ -170,7 +170,11 @@ def api_live_games():
     try:
         return jsonify(live_feed.todays_games())
     except FeedError as e:
+        app.logger.warning("live games feed error: %s", e)
         return jsonify({"date": None, "games": [], "error": str(e)}), 502
+    except Exception as e:  # never 500 the dropdown; show the reason instead
+        app.logger.exception("live games failed")
+        return jsonify({"date": None, "games": [], "error": f"{e.__class__.__name__}: {e}"}), 502
 
 
 @app.route("/api/model-info")
