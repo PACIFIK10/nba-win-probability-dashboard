@@ -4,7 +4,7 @@ services:
     env: python
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn --chdir src -k gevent -w 1 serve:app
+    startCommand: gunicorn --chdir src -k gthread -w 1 --threads 32 --timeout 0 serve:app
     envVars:
       - key: PYTHON_VERSION
         value: 3.11.9
